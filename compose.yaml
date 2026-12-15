@@ -1,6 +1,6 @@
 # EtherFlow – DeFi Blockchain Analytics Platform
 #
-#   docker compose up -d                      core: HDFS (namenode + 2 datanodes, lake zones)
+#   docker compose up -d                      core: HDFS, Spark (master + 2 workers)
 #
 # Copy .env.example to .env first. All UIs are bound to 127.0.0.1 only.
 
@@ -11,6 +11,13 @@ x-hadoop: &hadoop
   pull_policy: never   # built by the namenode service
   environment:
     HADOOP_HEAPSIZE_MAX: 512m
+
+x-spark: &spark
+  image: etherflow/spark:${SPARK_VERSION:?set in .env}
+  pull_policy: never   # built by the spark-master service
+  volumes:
+    - ./spark/jobs:/opt/etherflow/jobs:ro
+    - ./data/landing:/data/landing
 
 services:
   # ---------------------------------------------------------------- HDFS (data lake)
@@ -79,6 +86,57 @@ services:
       datanode2:
         condition: service_healthy
     restart: "no"
+
+  # ---------------------------------------------------------------- Spark (batch + streaming)
+  spark-master:
+    <<: *spark
+    build:
+      context: ./spark
+      args:
+        SPARK_VERSION: ${SPARK_VERSION}
+    container_name: spark-master
+    hostname: spark-master
+    command: ["/opt/spark/bin/spark-class", "org.apache.spark.deploy.master.Master"]
+    environment:
+      # Standalone gives an app every free core unless it sets spark.cores.max; cap the default at 2
+      SPARK_MASTER_OPTS: -Dspark.deploy.defaultCores=2
+    ports:
+      - "127.0.0.1:${SPARK_UI_PORT:-8088}:8080"   # master UI
+      - "127.0.0.1:4040:4040"   # UI of jobs submitted via docker exec
+    healthcheck:
+      test: ["CMD", "curl", "-fs", "http://localhost:8080/"]
+      interval: 10s
+      retries: 12
+
+  spark-worker1:
+    <<: *spark
+    hostname: spark-worker1
+    command: ["/opt/spark/bin/spark-class", "org.apache.spark.deploy.worker.Worker", "spark://spark-master:7077"]
+    environment:
+      SPARK_WORKER_CORES: ${SPARK_WORKER_CORES:-2}
+      SPARK_WORKER_MEMORY: ${SPARK_WORKER_MEMORY:-2g}
+    depends_on:
+      spark-master:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-fs", "http://localhost:8081/"]
+      interval: 10s
+      retries: 12
+
+  spark-worker2:
+    <<: *spark
+    hostname: spark-worker2
+    command: ["/opt/spark/bin/spark-class", "org.apache.spark.deploy.worker.Worker", "spark://spark-master:7077"]
+    environment:
+      SPARK_WORKER_CORES: ${SPARK_WORKER_CORES:-2}
+      SPARK_WORKER_MEMORY: ${SPARK_WORKER_MEMORY:-2g}
+    depends_on:
+      spark-master:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-fs", "http://localhost:8081/"]
+      interval: 10s
+      retries: 12
 
 volumes:
   hdfs-name:
