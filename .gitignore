@@ -134,7 +134,7 @@ data/curated/*
 # =========================
 .env
 .env.*
-hadoop.env
+!.env.example
 docker-compose.override.yml
 
 # =========================
@@ -147,4 +147,9 @@ docker-compose.override.yml
 *.p12
 secrets/
 *.csv
-big-data-system/data/batch/ethereum/ethereum_sample.csv
+
+# =========================
+# EtherFlow
+# =========================
+data/landing/*
+!data/landing/.gitkeep
