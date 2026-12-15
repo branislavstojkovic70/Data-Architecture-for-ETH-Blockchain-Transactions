@@ -1,0 +1,86 @@
+# EtherFlow – DeFi Blockchain Analytics Platform
+#
+#   docker compose up -d                      core: HDFS (namenode + 2 datanodes, lake zones)
+#
+# Copy .env.example to .env first. All UIs are bound to 127.0.0.1 only.
+
+name: etherflow
+
+x-hadoop: &hadoop
+  image: etherflow/hadoop:${HADOOP_VERSION:?set in .env}
+  pull_policy: never   # built by the namenode service
+  environment:
+    HADOOP_HEAPSIZE_MAX: 512m
+
+services:
+  # ---------------------------------------------------------------- HDFS (data lake)
+  namenode:
+    <<: *hadoop
+    build:
+      context: ./hadoop
+      args:
+        HADOOP_VERSION: ${HADOOP_VERSION}
+    hostname: namenode
+    command: ["namenode"]
+    ports:
+      - "127.0.0.1:9870:9870"
+    volumes:
+      - hdfs-name:/hadoop/dfs/name
+    healthcheck:
+      test: ["CMD", "curl", "-fs", "http://localhost:9870/"]
+      interval: 10s
+      retries: 12
+
+  datanode1:
+    <<: *hadoop
+    hostname: datanode1
+    command: ["datanode"]
+    volumes:
+      - hdfs-data1:/hadoop/dfs/data
+    depends_on:
+      namenode:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-fs", "http://localhost:9864/"]
+      interval: 10s
+      retries: 12
+
+  datanode2:
+    <<: *hadoop
+    hostname: datanode2
+    command: ["datanode"]
+    volumes:
+      - hdfs-data2:/hadoop/dfs/data
+    depends_on:
+      namenode:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-fs", "http://localhost:9864/"]
+      interval: 10s
+      retries: 12
+
+  # Creates the medallion zones once both datanodes are up
+  hdfs-init:
+    <<: *hadoop
+    command:
+      - hdfs
+      - dfs
+      - -mkdir
+      - -p
+      - /lake/raw/ethereum/transactions
+      - /lake/raw/binance/trades
+      - /lake/raw/binance/book
+      - /lake/transformed
+      - /lake/curated
+      - /checkpoints
+    depends_on:
+      datanode1:
+        condition: service_healthy
+      datanode2:
+        condition: service_healthy
+    restart: "no"
+
+volumes:
+  hdfs-name:
+  hdfs-data1:
+  hdfs-data2:
