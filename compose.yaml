@@ -1,6 +1,8 @@
 # EtherFlow – DeFi Blockchain Analytics Platform
 #
 #   docker compose up -d                      core: HDFS, Spark, Elasticsearch, Kibana
+#   docker compose --profile stream up -d     + Kafka, Binance producer
+#   docker compose --profile stream --profile tools up -d   + Kafka UI (needs the stream profile)
 #
 # Copy .env.example to .env first. All UIs are bound to 127.0.0.1 only.
 
@@ -170,8 +172,92 @@ services:
       interval: 15s
       retries: 20
 
+  # ---------------------------------------------------------------- Streaming ingestion (Kafka + producer)
+  kafka:
+    image: apache/kafka:${KAFKA_VERSION:?set in .env}
+    hostname: kafka
+    environment:
+      CLUSTER_ID: ${KAFKA_CLUSTER_ID:?set in .env}
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:29093
+      KAFKA_LISTENERS: CONTROLLER://:29093,PLAINTEXT://:19092,PLAINTEXT_HOST://:9092
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:19092,PLAINTEXT_HOST://localhost:9094
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_SHARE_COORDINATOR_STATE_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_SHARE_COORDINATOR_STATE_TOPIC_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+      KAFKA_HEAP_OPTS: -Xms512m -Xmx512m
+    ports:
+      - "127.0.0.1:9094:9092"
+    volumes:
+      - kafka-data:/var/lib/kafka/data
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:19092 --list >/dev/null"]
+      interval: 15s
+      timeout: 20s
+      retries: 10
+    profiles: ["stream"]
+
+  kafka-init:
+    image: apache/kafka:${KAFKA_VERSION:?set in .env}
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        for t in binance.ethusdt.trades binance.ethusdt.book; do
+          /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:19092 --create --if-not-exists \
+            --topic "$$t" --partitions 3 --replication-factor 1 --config retention.ms=259200000
+        done
+    depends_on:
+      kafka:
+        condition: service_healthy
+    restart: "no"
+    profiles: ["stream"]
+
+  producer:
+    build: ./producer
+    image: etherflow/producer:latest
+    environment:
+      KAFKA_BOOTSTRAP: kafka:19092
+      BINANCE_WS_URL: ${BINANCE_WS_URL:?set in .env}
+      BOOK_MIN_INTERVAL_MS: ${BOOK_MIN_INTERVAL_MS:-1000}
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os,sys,time; sys.exit(time.time()-os.path.getmtime('/tmp/heartbeat') > 120)"]
+      interval: 30s
+      start_period: 30s
+      retries: 3
+    profiles: ["stream"]
+
+  # Long-running Spark application (client mode: the driver runs here, executors on the workers).
+  # Kafka -> raw Delta -> transformed Delta, and Kafka -> 1-minute candles -> Elasticsearch.
+  # Resources (2 cores, 1 executor of 1 core/768m per worker) are set in stream_app.py; --conf here would override them.
+  # ---------------------------------------------------------------- Tools
+  kafka-ui:
+    image: kafbat/kafka-ui:${KAFKA_UI_VERSION:?set in .env}
+    environment:
+      KAFKA_CLUSTERS_0_NAME: etherflow
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:19092
+    ports:
+      - "127.0.0.1:8085:8080"
+    depends_on:
+      kafka:
+        condition: service_healthy
+    profiles: ["tools"]
+
 volumes:
   hdfs-name:
   hdfs-data1:
   hdfs-data2:
   es-data:
+  kafka-data:
