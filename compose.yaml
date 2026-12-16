@@ -1,6 +1,6 @@
 # EtherFlow – DeFi Blockchain Analytics Platform
 #
-#   docker compose up -d                      core: HDFS, Spark (master + 2 workers)
+#   docker compose up -d                      core: HDFS, Spark, Elasticsearch, Kibana
 #
 # Copy .env.example to .env first. All UIs are bound to 127.0.0.1 only.
 
@@ -138,7 +138,40 @@ services:
       interval: 10s
       retries: 12
 
+  # ---------------------------------------------------------------- Serving (Elasticsearch + Kibana)
+  elasticsearch:
+    image: docker.elastic.co/elasticsearch/elasticsearch:${ELASTIC_VERSION:?set in .env}
+    environment:
+      discovery.type: single-node
+      xpack.security.enabled: "false"
+      ES_JAVA_OPTS: -Xms${ES_HEAP:-1g} -Xmx${ES_HEAP:-1g}
+    ports:
+      - "127.0.0.1:9200:9200"
+    volumes:
+      - es-data:/usr/share/elasticsearch/data
+    # The VM is memory-tight: if the kernel OOM-kills ES, Docker brings it back
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fs http://localhost:9200/_cluster/health | grep -qv '\"status\":\"red\"'"]
+      interval: 10s
+      retries: 18
+
+  kibana:
+    image: docker.elastic.co/kibana/kibana:${ELASTIC_VERSION:?set in .env}
+    environment:
+      ELASTICSEARCH_HOSTS: http://elasticsearch:9200
+    ports:
+      - "127.0.0.1:5601:5601"
+    depends_on:
+      elasticsearch:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fs http://localhost:5601/api/status | grep -q '\"level\":\"available\"'"]
+      interval: 15s
+      retries: 20
+
 volumes:
   hdfs-name:
   hdfs-data1:
   hdfs-data2:
+  es-data:
