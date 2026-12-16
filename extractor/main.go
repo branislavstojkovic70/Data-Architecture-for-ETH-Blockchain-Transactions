@@ -196,6 +196,9 @@ func (c *Client) fetch(ctx context.Context, nums []uint64, withReceipts bool) ([
 	for _, r := range out {
 		switch {
 		case r.ID < len(nums):
+			if string(r.Result) == "null" || len(r.Result) == 0 {
+				continue // blok jos ne postoji: ostaje nil i prijavljuje se ispod
+			}
 			var b Block
 			if err := json.Unmarshal(r.Result, &b); err != nil {
 				return nil, fmt.Errorf("parsiranje bloka: %v", err)
@@ -278,9 +281,9 @@ func main() {
 	fullInput := flag.Bool("full-input", false, "upisi ceo input (calldata) - fajl raste mnogo brze")
 	flag.Parse()
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	ctx, cancel := context.WithCancel(ctx)
+	ctx, cancel := context.WithCancel(sigCtx)
 	defer cancel()
 
 	client := &Client{url: *rpcURL, http: &http.Client{Timeout: 60 * time.Second}}
@@ -439,11 +442,27 @@ func main() {
 
 	w.Flush()
 	bw.Flush()
+	f.Close()
 
+	// Nezavrsen opseg (greska ili prekid) mora da vrati exit != 0, inace orkestrator
+	// prihvata delimican fajl kao uspeh. Dostignut -size-mb je regularan kraj.
+	failed := false
 	if v := fatal.Load(); v != nil {
 		log.Printf("GRESKA: %v", v)
+		failed = true
+	} else if !done && sigCtx.Err() != nil {
+		log.Printf("GRESKA: prekinuto signalom pre kraja opsega")
+		failed = true
+	} else if want := int64(end) - int64(*startBlock) + 1; !done && want > 0 && blockCount != want {
+		log.Printf("GRESKA: preuzeto %d blokova od %d u opsegu %d - %d", blockCount, want, *startBlock, end)
+		failed = true
+	}
+	if failed {
 		log.Printf("podaci do sada su sacuvani u %s", *out)
 	}
 	log.Printf("GOTOVO: %s | %.1f MB | %d transakcija | %d blokova (%d - %d) | %s",
 		*out, float64(cw.n)/(1<<20), txCount, blockCount, minBlock, end, time.Since(start).Round(time.Second))
+	if failed {
+		os.Exit(1)
+	}
 }
