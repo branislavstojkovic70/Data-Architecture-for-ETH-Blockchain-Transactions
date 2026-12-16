@@ -3,6 +3,7 @@
 #   docker compose up -d                      core: HDFS, Spark, Elasticsearch, Kibana
 #   docker compose --profile stream up -d     + Kafka, Binance producer
 #   docker compose --profile stream --profile tools up -d   + Kafka UI (needs the stream profile)
+#   docker compose run --rm extractor -start S -end E -out /data/landing/eth_S_E.csv   (manual extract; DAG seed mode expects this name)
 #
 # Copy .env.example to .env first. All UIs are bound to 127.0.0.1 only.
 
@@ -242,6 +243,16 @@ services:
   # Long-running Spark application (client mode: the driver runs here, executors on the workers).
   # Kafka -> raw Delta -> transformed Delta, and Kafka -> 1-minute candles -> Elasticsearch.
   # Resources (2 cores, 1 executor of 1 core/768m per worker) are set in stream_app.py; --conf here would override them.
+  # ---------------------------------------------------------------- Batch ingestion (Go extractor, run on demand)
+  extractor:
+    build: ./extractor
+    image: etherflow/extractor:latest
+    environment:
+      ETH_RPC_URL: ${ETH_RPC_URL:?set in .env}
+    volumes:
+      - ./data/landing:/data/landing
+    profiles: ["tools"]
+
   # ---------------------------------------------------------------- Tools
   kafka-ui:
     image: kafbat/kafka-ui:${KAFKA_UI_VERSION:?set in .env}
