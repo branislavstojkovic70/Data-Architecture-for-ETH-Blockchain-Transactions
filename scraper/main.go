@@ -179,7 +179,30 @@ type blockData struct {
 	receipts map[string]*Receipt
 }
 
+// errIncomplete: cvor je odgovorio bez greske, ali fale receipts (npr. eth_getBlockReceipts vrati null na
+// preopterecenom javnom cvoru). Takvi redovi bi imali prazne gas_used/status, pa se batch ponavlja.
+var errIncomplete = errors.New("nepotpuni receipts")
+
 func (c *Client) fetch(ctx context.Context, nums []uint64, withReceipts bool) ([]blockData, error) {
+	backoff := time.Second
+	for attempt := 1; ; attempt++ {
+		res, err := c.fetchOnce(ctx, nums, withReceipts)
+		if err == nil {
+			return res, nil
+		}
+		if !errors.Is(err, errIncomplete) || attempt == 6 {
+			return nil, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(backoff):
+		}
+		backoff *= 2
+	}
+}
+
+func (c *Client) fetchOnce(ctx context.Context, nums []uint64, withReceipts bool) ([]blockData, error) {
 	var reqs []rpcReq
 	for i, n := range nums {
 		tag := "0x" + strconv.FormatUint(n, 16)
@@ -219,6 +242,13 @@ func (c *Client) fetch(ctx context.Context, nums []uint64, withReceipts bool) ([
 	for i := range res {
 		if res[i].block == nil {
 			return nil, fmt.Errorf("blok %d nije vracen (null)", nums[i])
+		}
+		if withReceipts {
+			for _, tx := range res[i].block.Transactions {
+				if res[i].receipts[tx.Hash] == nil {
+					return nil, fmt.Errorf("%w: blok %d, tx %s", errIncomplete, nums[i], tx.Hash)
+				}
+			}
 		}
 	}
 	return res, nil
