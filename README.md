@@ -1,204 +1,322 @@
-# EtherFlow – DeFi Blockchain Analytics Platform
+# EtherFlow
 
-Projekat iz predmeta **Arhitektura sistema velikih skupova podataka** (ASVSP), FTN Novi Sad.
-Autor: Branislav Stojković, E2 64/2025.
+**A containerized big-data platform for Ethereum on-chain activity and the live ETH market.**
+EtherFlow ingests historical Ethereum transactions and a real-time Binance trade stream into an HDFS lakehouse
+(raw → transformed → curated), processes both with Apache Spark, and serves the results through Elasticsearch and Kibana.
+The whole system runs locally with one `docker compose` file.
 
-EtherFlow analizira Ethereum mrežu i ETH tržište za dve persone:
+![Architecture](docs/architecture.png)
 
-- **Marko Petrović (31), DeFi trejder** – kada je gas najjeftiniji, koliku napojnicu (priority fee) da da, kada tržište postaje opasno.
-- **Jelena Marković (38), risk i compliance analitičarka na berzi** – ko nosi najveći deo volumena, koje adrese se ponašaju kao botovi, gde korisnici gube novac, da li je skok cene manipulacija.
+> University project for *Architecture of Big Data Systems* (ASVSP), Faculty of Technical Sciences, Novi Sad.
+> Status: **KT2 (architecture and data ingestion) complete** · KT3 (analytics and dashboards) in progress.
 
-Dva izvora različitog porekla:
+## Contents
 
-| | Primarni skup (paketna obrada) | Tok (obrada u realnom vremenu) |
+- [What it does](#what-it-does)
+- [Architecture](#architecture)
+- [Tech stack](#tech-stack)
+- [Getting started](#getting-started)
+- [Loading data](#loading-data)
+- [Services, profiles and ports](#services-profiles-and-ports)
+- [Configuration](#configuration)
+- [Data lake layout](#data-lake-layout)
+- [Repository structure](#repository-structure)
+- [Navigating the code](#navigating-the-code)
+- [Operations and troubleshooting](#operations-and-troubleshooting)
+- [Roadmap](#roadmap)
+- [Documentation](#documentation)
+- [Author and license](#author-and-license)
+
+## What it does
+
+EtherFlow answers questions for two user personas:
+
+- **A DeFi trader**: when is gas cheapest, how large a priority fee lands a transaction early in a block, when the market turns volatile.
+- **A risk and compliance analyst at an exchange**: who moves most of the volume, which addresses behave like bots, where users lose money on failed transactions, whether a price spike looks like manipulation.
+
+It combines two independent sources:
+
+| | Historical (batch) | Real time (stream) |
 |---|---|---|
-| Izvor | Ethereum mainnet, JSON-RPC čvor | Binance javni WebSocket (bez ključa) |
-| Prikupljanje | Sopstveni Go extractor `ethcsv` (`eth_getBlockByNumber`, `eth_getBlockReceipts`) | Python producer → Kafka |
-| Format | CSV, 24 kolone, jedan red = jedna transakcija | JSON: `ethusdt@trade`, `ethusdt@bookTicker` |
-| Obim | 2,15 GB, 5.378.938 transakcija (blokovi 26.501.576–26.521.965, 26–29. 11. 2026), ~0,75 GB novih podataka dnevno | desetine poruka u sekundi |
+| Source | Ethereum mainnet via JSON-RPC | Binance public WebSocket (no API key) |
+| Collected by | `ethcsv`, a Go extractor (`eth_getBlockByNumber` + `eth_getBlockReceipts`) | Python producer → Kafka |
+| Shape | CSV, 24 columns, one row per transaction | JSON events: `ethusdt@trade`, `ethusdt@bookTicker` |
+| Volume | 2.15 GB seed (5,378,938 transactions), ~0.75 GB per day of chain | ~22 trades/s, order book throttled to ~1/s |
 
-## Arhitektura
+What is implemented today:
 
-![Arhitektura](docs/architecture.png)
+- **Batch lane**: an Airflow DAG extracts a block range, copies the CSV byte-for-byte into the raw zone, transforms it into a Delta table (idempotent `MERGE` on `tx_hash`) and runs a quality gate.
+- **Stream lane**: one Spark Structured Streaming app archives both Kafka topics into append-only Delta tables, builds typed tables from that archive, and writes 1-minute price candles to Elasticsearch.
+- **Not yet**: the 12 analytical batch queries, 5 windowed/joined stream processors and Kibana dashboards (see [Roadmap](#roadmap)).
 
-Paketna traka: Airflow pokreće extractor, CSV se bez izmena kopira u **raw** zonu na HDFS-u, Spark ga čisti i obogaćuje u **transformed** zonu (Delta Lake, `MERGE` po `tx_hash`) i proverava kvalitet; u KT3 Spark SQL sa window funkcijama puni **curated** zonu, a rezultati idu u Elasticsearch i Kibanu.
-Traka toka: producer šalje Binance poruke u Kafku, a jedna Spark Structured Streaming aplikacija ih arhivira u raw (append-only Delta), iz te arhive puni transformed (bronze → silver) i, direktno iz Kafke, već u KT2 upisuje minutne sveće u Elasticsearch; u KT3 dobija prozore i spajanja (tok-tok i tok-paket).
-Detalji: [`docs/architecture.md`](docs/architecture.md).
+## Architecture
 
-## Tehnologije
-
-| Komponenta | Verzija | Kontejner |
+| Layer | Component | Role |
 |---|---|---|
-| HDFS (Hadoop) | 3.5.0, 1 namenode + 2 datanode-a, replikacija 2 | sopstvena multi-arch slika `hadoop/` (`eclipse-temurin:17-jre`) |
-| Apache Spark | 4.1.4 (Scala 2.13, Java 17), standalone master + 2 workera | `spark/` (`apache/spark:4.1.4-scala2.13-java17-python3-ubuntu`) |
-| Delta Lake | 4.5.0 (`delta-spark_4.1_2.13`) | jar u Spark slici |
-| Konektori | `spark-sql-kafka-0-10_2.13:4.1.4`, `elasticsearch-spark-41_2.13:9.6.0` | preuzeti pri izgradnji slike (rad bez interneta) |
-| Apache Kafka | 4.4.0, KRaft, jedan broker | `apache/kafka:4.4.0` |
-| Elasticsearch, Kibana | 9.6.0 | zvanične Elastic slike |
-| Apache Airflow | 3.4.1 (Python 3.12), LocalExecutor + PostgreSQL 17 | `airflow/` (zvanična slika + docker CLI + `ethcsv`) |
-| Go extractor `ethcsv` | Go 1.27 | `extractor/` (multi-stage → `scratch`) |
-| Python producer | Python 3.12, `confluent-kafka` 2.16.2, `websockets` 17.4 | `producer/` (`python:3.12-slim`) |
-| Kafka UI | kafbat v1.5.1 | `kafbat/kafka-ui:v1.5.1` |
+| Ingestion | Go extractor, Python producer | Pull blocks + receipts from an RPC node; push Binance events to Kafka |
+| Messaging | Apache Kafka (KRaft) | Buffer and replay log for the stream (72 h retention) |
+| Storage | HDFS + Delta Lake | Medallion data lake: raw (immutable), transformed (cleaned), curated (results) |
+| Processing | Apache Spark | Batch (Spark SQL) and Structured Streaming on one standalone cluster |
+| Serving | Elasticsearch + Kibana | Indexed results and dashboards |
+| Orchestration | Apache Airflow | Schedules and retries the batch pipeline |
 
-Sve verzije su fiksirane u [`.env.example`](.env.example).
+**Batch:** Airflow → `ethcsv` → `data/landing` → `01_ingest_raw` → **raw** → `02_transform` → **transformed** (Delta) → `03_quality`.
+Spark jobs are launched with `docker exec spark-master spark-submit …`, so the driver always runs inside the Spark image.
 
-## Brzi start
+**Stream:** Binance → producer → Kafka → `stream_app` → **raw** archive (append-only Delta) → **transformed** trades and order book; Kafka → 1-minute candles → Elasticsearch index `stream-trades-1m` → Kibana.
 
-**Preduslovi:** Docker Desktop (Compose v2) sa **≥ 12 GB memorije** za sve profile odjednom, 16 GB udobno (Settings → Resources). Sa ~8 GB: batch i tok pokretati odvojeno, Kibanu samo uz jedan od njih, i nikad dodatni `spark-submit` dok radi profil `stream` (kernel tada gasi Elasticsearch zbog memorije). Okvirno 25 GB slobodnog prostora na disku (slike ~14 GB, početni skup u HDFS-u sa replikacijom 2 još nekoliko GB).
+Design rationale, alternatives considered and the decision log are in [`docs/design-session.md`](docs/design-session.md).
+
+## Tech stack
+
+All versions are pinned in [`.env.example`](.env.example) and the Dockerfiles. Every image runs natively on `amd64` and `arm64`.
+
+| Component | Version | Image |
+|---|---|---|
+| Hadoop HDFS | 3.5.0 (1 NameNode, 2 DataNodes, replication 2) | own image, [`hadoop/`](hadoop/) |
+| Apache Spark | 4.1.4 (Scala 2.13, Java 17, Python 3.10), master + 2 workers | own image on `apache/spark`, [`spark/`](spark/) |
+| Delta Lake | 4.5.0 (`delta-spark_4.1_2.13`) | baked into the Spark image |
+| Spark connectors | `spark-sql-kafka-0-10_2.13:4.1.4`, `elasticsearch-spark-41_2.13:9.6.0` | resolved at build time (jobs run offline) |
+| Apache Kafka | 4.4.0, KRaft, single broker | `apache/kafka` |
+| Elasticsearch, Kibana | 9.6.0 | official Elastic images |
+| Apache Airflow | 3.4.1 (LocalExecutor, PostgreSQL 17) | own image on `apache/airflow`, [`airflow/`](airflow/) |
+| Extractor | Go 1.27 | multi-stage → `scratch`, [`extractor/`](extractor/) |
+| Producer | Python 3.12, `confluent-kafka`, `websockets` | [`producer/`](producer/) |
+| Kafka UI | kafbat v1.5.1 | `kafbat/kafka-ui` |
+
+## Getting started
+
+### Prerequisites
+
+- Docker with Compose v2 (`docker compose version`).
+- **Memory: 12 GB or more for Docker** to run every profile at once; 16 GB is comfortable. With about 8 GB, run the batch and stream lanes one at a time (see [Operations](#operations-and-troubleshooting)).
+- About 25 GB of free disk (images ~14 GB, plus lake data).
+
+### Quick start
 
 ```bash
-git clone <repo> && cd Data-Architecture-for-ETH-Blockchain-Transactions
-cp .env.example .env                 # promeni AIRFLOW_DB_PASSWORD, AIRFLOW_JWT_SECRET i AIRFLOW_FERNET_KEY (komanda je u .env.example)
+git clone https://github.com/branislavstojkovic70/Data-Architecture-for-ETH-Blockchain-Transactions.git
+cd Data-Architecture-for-ETH-Blockchain-Transactions
+
+cp .env.example .env    # then set your own AIRFLOW_DB_PASSWORD, AIRFLOW_JWT_SECRET and AIRFLOW_FERNET_KEY
 docker compose --profile stream --profile batch --profile tools build
 
-docker compose up -d                                   # jezgro: HDFS, Spark, Elasticsearch, Kibana
-docker compose --profile stream up -d                  # + Kafka, producer, stream-app
-docker compose --profile batch up -d                   # + Airflow (PostgreSQL, api-server, scheduler, dag-processor)
-docker compose --profile stream --profile tools up -d kafka-ui   # Kafka UI (zavisi od Kafke iz profila stream)
-
-docker compose --profile stream --profile batch --profile tools ps -a
+docker compose up -d                      # core: HDFS, Spark, Elasticsearch, Kibana
+docker compose --profile stream up -d     # + Kafka, producer, streaming app
+docker compose --profile batch up -d      # + Airflow
 ```
 
-| Profil | Servisi |
-|---|---|
-| jezgro (bez profila) | `namenode`, `datanode1`, `datanode2`, `hdfs-init`, `spark-master`, `spark-worker1`, `spark-worker2`, `elasticsearch`, `kibana` |
-| `stream` | `kafka`, `kafka-init`, `producer`, `stream-app` |
-| `batch` | `airflow-db`, `airflow-init`, `airflow-apiserver`, `airflow-scheduler`, `airflow-dag-processor` |
-| `tools` | `extractor` (pokreće se na zahtev), `kafka-ui` |
+### Verify it works
 
-Ukupno 20 servisa. Čekaju jedni druge preko healthcheck-ova; `hdfs-init`, `kafka-init` i `airflow-init` se završe sa `Exited (0)`. `elasticsearch`, `producer`, `stream-app`, `airflow-apiserver`, `airflow-scheduler` i `airflow-dag-processor` imaju `restart: unless-stopped`.
-Zaustavljanje: `docker compose --profile stream --profile batch --profile tools stop` (podaci ostaju u volumenima; `down -v` ih briše).
+```bash
+docker compose --profile stream --profile batch ps                 # everything healthy; *-init services "Exited (0)"
+docker compose exec namenode hdfs dfs -ls -R /lake                  # raw / transformed / curated zones exist
+curl -s localhost:9200/stream-trades-1m/_count                      # candles arrive ~2 min after the stream starts
+```
 
-## Portovi
+Then open the UIs: HDFS http://localhost:9870, Spark http://localhost:8088, Airflow http://localhost:8080, Kibana http://localhost:5601.
 
-Svi portovi su vezani samo za `127.0.0.1`.
+## Loading data
 
-| Servis | Adresa |
-|---|---|
-| HDFS NameNode UI | http://localhost:9870 |
-| Spark master UI | http://localhost:8088 (`SPARK_UI_PORT`) |
-| Spark UI batch posla (dok radi) | http://localhost:4040 |
-| Spark UI aplikacije toka | http://localhost:4041 |
-| Elasticsearch | http://localhost:9200 |
-| Kibana | http://localhost:5601 |
-| Airflow | http://localhost:8080 (bez prijave, lokalni korisnik je admin) |
-| Kafka UI | http://localhost:8085 |
-| Kafka sa hosta | `localhost:9094` |
-
-## Učitavanje podataka
-
-Učitavanje radi DAG `eth_batch_pipeline` u Airflow-u:
+Batch loading is done by the Airflow DAG **`eth_batch_pipeline`**:
 
 ```
 compute_range → extract_eth → ingest_raw → save_last_block → transform → quality_check
                                            save_last_block → cleanup_landing
 ```
 
-DAG je pri prvom startu pauziran: u Airflow UI-ju ga otpauziraj (ili `docker compose --profile batch exec airflow-apiserver airflow dags unpause eth_batch_pipeline`). Na računaru sa malo memorije ostavi ga pauziranog kada ga ne koristiš, da zakazani run u 02:00 UTC (7.200 blokova) ne krene sam.
-Pokreće se dugmetom **Trigger** u UI-ju (forma sa parametrima) ili iz terminala sa `airflow dags trigger … --conf '{…}'`.
+The DAG starts **paused**. Unpause it in the Airflow UI or with
+`docker compose --profile batch exec airflow-apiserver airflow dags unpause eth_batch_pipeline`.
+Once unpaused it also runs daily at 02:00 UTC.
 
-| Parametar | Podrazumevano | Značenje |
+| Parameter | Default | Meaning |
 |---|---|---|
-| `mode` | `incremental` | `incremental` preuzima nove blokove; `seed` učitava postojeći fajl iz `data/landing` bez extractora |
-| `max_blocks` | 7200 | Najviše blokova po pokretanju (≈ 1 dan ≈ 0,75 GB ≈ 15 min). Za demo: 50 |
-| `seed_file` | – | Samo za `seed`: fajl u `data/landing` sa imenom `eth_<start>_<end>.csv` |
-| `workers`, `batch` | 4, 10 | Paralelizam extractora (`-workers`, `-batch`) |
-| `keep_landing` | `false` | Ne briši CSV iz landing-a posle učitavanja u raw |
+| `mode` | `incremental` | `incremental` extracts new blocks; `seed` ingests an existing file from `data/landing` |
+| `max_blocks` | `7200` | Block cap per run (≈ 1 day, ≈ 0.75 GB). Use `50` for a quick demo |
+| `seed_file` | | `seed` only: a file in `data/landing` named `eth_<start>_<end>.csv` |
+| `workers`, `batch` | `4`, `10` | Extractor parallelism (`ethcsv -workers`, `-batch`) |
+| `keep_landing` | `false` | Keep the landing CSV after it is copied to the raw zone |
 
-**1. Početni skup (seed).** Skup od 2 GB nije u repozitorijumu. Ako ga imaš kao CSV iz `ethcsv`, stavi ga u landing pod imenom koje nosi opseg blokova i pokreni `seed`:
-
-```bash
-cp -c ~/Desktop/ethcsv/eth_transactions.csv data/landing/eth_26501576_26521965.csv   # macOS: APFS klon, bez dodatnog prostora
-docker compose --profile batch exec airflow-apiserver airflow dags trigger eth_batch_pipeline \
-  --conf '{"mode": "seed", "seed_file": "eth_26501576_26521965.csv"}'
-```
-
-Seed prolazi isti lanac kao i inkrementalno učitavanje (raw → transformed → provera kvaliteta) i postavlja vodeni žig na poslednji blok iz fajla. Izmereno: 1 min 47 s (kopija u raw 11,5 s, transformacija 67 s, provera 24 s), 5.378.938 redova u transformed.
-Bez gotovog CSV-a: ručno pokretanje u `incremental` režimu na praznom lake-u preuzima poslednjih `max_blocks` finalizovanih blokova.
-
-**2. Inkrementalno.** Zakazano svaki dan u 02:00 UTC. Opseg počinje od vodenog žiga (max od Airflow Variable `eth_last_block` i najvećeg bloka iz imena fajlova u raw zoni), ima najviše `max_blocks` blokova i završava se na **finalizovanom** bloku (bez reorganizacija lanca). Zakazani run na praznom lake-u se preskače.
-
-**3. Demo.** Ručni run sa `max_blocks = 50` (≈ 5 MB) prolazi ceo DAG za manje od minuta (izmereno 49 s, 12.571 transakcija):
+**Demo run** (50 blocks, under a minute end to end):
 
 ```bash
 docker compose --profile batch exec airflow-apiserver airflow dags trigger eth_batch_pipeline \
   --conf '{"mode": "incremental", "max_blocks": 50}'
 ```
 
-**4. Ručno pokretanje extractora** (npr. za dopunu rupe u opsegu), pa `seed` sa tim fajlom:
+**Seed from an existing CSV** produced by `ethcsv` (the 2 GB dataset is not stored in git):
 
 ```bash
-docker compose run --rm extractor -rpc https://ethereum-rpc.publicnode.com \
-  -start 26501636 -end 26501645 -size-mb 1048576 -out /data/landing/eth_26501636_26501645.csv
+cp /path/to/eth_transactions.csv data/landing/eth_26501576_26521965.csv   # name = block range in the file
+docker compose --profile batch exec airflow-apiserver airflow dags trigger eth_batch_pipeline \
+  --conf '{"mode": "seed", "seed_file": "eth_26501576_26521965.csv"}'
 ```
 
-Extractor ide unazad od `-end` do `-start`; izlazi sa kodom ≠ 0 ako opseg nije kompletan (greška RPC-a ili prekid).
+How incremental runs pick their range:
+- **Start:** the next block after the watermark, i.e. the higher of the Airflow Variable `eth_last_block` and the highest block found in the raw zone's file names.
+- **Size and end:** at most `max_blocks` blocks, ending at the chain's **finalized** block.
+- **Empty lake:** a scheduled run on an empty lake is skipped; a manual run starts from the newest `max_blocks` blocks.
 
-**Tok** nema poseban korak: `docker compose --profile stream up -d` pokreće producer i `stream-app`, koji odmah pišu u raw i transformed zonu i u indeks `stream-trades-1m` (prvi dokument posle ~2 minuta). Kibana data view za taj indeks:
+**Stream** loading needs no trigger: `docker compose --profile stream up -d` starts the producer and `stream-app`. To browse the candles in Kibana, create the data view once:
 
 ```bash
-curl -X POST 127.0.0.1:5601/api/data_views/data_view -H 'kbn-xsrf: true' -H 'Content-Type: application/json' \
+curl -X POST localhost:5601/api/data_views/data_view -H 'kbn-xsrf: true' -H 'Content-Type: application/json' \
   -d '{"data_view":{"id":"stream-trades-1m","title":"stream-trades-1m","name":"stream-trades-1m","timeFieldName":"window_start"},"override":true}'
 ```
 
-Spark posao se može pokrenuti i ručno, unutar Spark slike:
+**Run a Spark job or the extractor by hand:**
 
 ```bash
+# rebuild the transformed table from the raw zone
 docker exec spark-master /opt/spark/bin/spark-submit --py-files /opt/etherflow/jobs/common.py \
   /opt/etherflow/jobs/batch/02_transform.py --rebuild
+
+# extract a block range into data/landing (walks downward from -end to -start)
+docker compose run --rm extractor -start 26501636 -end 26501645 -size-mb 1048576 \
+  -out /data/landing/eth_26501636_26501645.csv
 ```
 
-Batch poslovi uzimaju najviše `BATCH_CORES_MAX` jezgara (podrazumevano 2, da ostane mesta za tok); za veliki backfill bez toka postavi 4 u `.env`.
+## Services, profiles and ports
 
-## Data lake
+| Profile | Services |
+|---|---|
+| core (no flag) | `namenode`, `datanode1`, `datanode2`, `hdfs-init`, `spark-master`, `spark-worker1`, `spark-worker2`, `elasticsearch`, `kibana` |
+| `stream` | `kafka`, `kafka-init`, `producer`, `stream-app` |
+| `batch` | `airflow-db`, `airflow-init`, `airflow-apiserver`, `airflow-scheduler`, `airflow-dag-processor` |
+| `tools` | `extractor` (on demand), `kafka-ui` (use together with `--profile stream`) |
 
-| Zona | Putanja | Format | Particija |
+All ports are bound to `127.0.0.1` only.
+
+| Service | URL |
+|---|---|
+| HDFS NameNode | http://localhost:9870 |
+| Spark master | http://localhost:8088 (`SPARK_UI_PORT`) |
+| Spark UI of a running batch job | http://localhost:4040 |
+| Spark UI of the streaming app | http://localhost:4041 |
+| Elasticsearch | http://localhost:9200 |
+| Kibana | http://localhost:5601 |
+| Airflow | http://localhost:8080 (local setup, no login) |
+| Kafka UI | http://localhost:8085 |
+| Kafka from the host | `localhost:9094` |
+
+## Configuration
+
+Everything is configured through `.env` (copied from [`.env.example`](.env.example), git-ignored).
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `HADOOP_VERSION`, `SPARK_VERSION`, `KAFKA_VERSION`, `ELASTIC_VERSION`, `AIRFLOW_VERSION`, `POSTGRES_VERSION`, `KAFKA_UI_VERSION` | pinned | Image versions |
+| `ETH_RPC_URL` | `https://ethereum-rpc.publicnode.com` | Ethereum JSON-RPC endpoint (any provider supporting `eth_getBlockReceipts`) |
+| `BINANCE_WS_URL` | `wss://data-stream.binance.vision/stream?...` | Binance combined stream |
+| `BOOK_MIN_INTERVAL_MS` | `1000` | Order-book snapshot throttle in the producer |
+| `KAFKA_CLUSTER_ID` | generated id | KRaft cluster id |
+| `SPARK_WORKER_CORES`, `SPARK_WORKER_MEMORY` | `2`, `2g` | Resources per Spark worker |
+| `BATCH_CORES_MAX` | `2` | Core cap for batch jobs (leaves room for the stream app; use `4` for a backfill with the stream stopped) |
+| `ES_HEAP` | `1g` | Elasticsearch JVM heap |
+| `SPARK_UI_PORT` | `8088` | Host port of the Spark master UI |
+| `AIRFLOW_UID`, `AIRFLOW_DB_PASSWORD`, `AIRFLOW_JWT_SECRET`, `AIRFLOW_FERNET_KEY` | | Airflow user and secrets (replace the examples) |
+
+## Data lake layout
+
+| Zone | Paths on `hdfs://namenode:8020` | Format | Partitioned by |
 |---|---|---|---|
-| Raw (bronze) | `/lake/raw/ethereum/transactions`, `/lake/raw/binance/{trades,book}` | originalni CSV + manifest; append-only Delta sa originalnim JSON-om | `ingest_date`; `date` |
+| Raw (bronze) | `/lake/raw/ethereum/transactions`, `/lake/raw/binance/{trades,book}` | original CSV + manifest; append-only Delta with the original JSON | `ingest_date`, `date` |
 | Transformed (silver) | `/lake/transformed/ethereum/transactions`, `/lake/transformed/binance/{trades,book}` | Delta (zstd) | `day` |
 | Curated (gold) | `/lake/curated/...` | Delta | KT3 |
+| Checkpoints | `/checkpoints/stream/<query>_v1` | Structured Streaming state | |
 
-Raw je nepromenljiv, transformed je idempotentan (insert-only `MERGE`, CHECK ograničenja) i može se ponovo izgraditi iz raw-a (`02_transform.py --rebuild`), a stare verzije Delta tabela ostaju 30 dana (time travel). Tabele toka dobijaju po jedan mali fajl po minutu; `stream-app` jednom na sat sažima zatvorene dane (`OPTIMIZE`).
-Potpuna definicija zona, šeme i pravila: [`docs/data-lake.md`](docs/data-lake.md).
+Guarantees:
+- **Raw is never modified.** Everything downstream can be rebuilt from it.
+- **Transformed is idempotent.** It uses an insert-only `MERGE` plus `CHECK` constraints.
+- **Time travel:** Delta keeps old versions for 30 days.
+- **Small files:** the streaming app compacts closed days once an hour.
 
-## Struktura repozitorijuma
+Full schemas and rules: [`docs/data-lake.md`](docs/data-lake.md).
+
+## Repository structure
 
 ```
 .
-├── compose.yaml            svi servisi i profili
-├── .env.example            verzije, resursi, portovi, tajne (kopirati u .env)
-├── hadoop/                 sopstvena Hadoop 3.5.0 slika, core-site.xml, hdfs-site.xml
+├── compose.yaml                 all services, profiles, healthchecks and volumes
+├── .env.example                 pinned versions, resources, ports, secrets (copy to .env)
+├── hadoop/                      HDFS image: Dockerfile, entrypoint.sh, core-site.xml, hdfs-site.xml
 ├── spark/
-│   ├── Dockerfile          Spark 4.1.4 + Delta + konektori
-│   ├── conf/               spark-defaults.conf, log4j2.properties
+│   ├── Dockerfile               Spark 4.1.4 + Delta + Kafka/Elasticsearch connectors
+│   ├── conf/                    spark-defaults.conf, log4j2.properties
 │   └── jobs/
-│       ├── common.py       putanje, šema, SparkSession
-│       ├── batch/          01_ingest_raw.py, 02_transform.py, 03_quality.py
-│       └── stream/         stream_app.py, fairscheduler.xml
+│       ├── common.py            lake paths, 24-column raw schema, batch SparkSession defaults
+│       ├── batch/               01_ingest_raw.py, 02_transform.py, 03_quality.py
+│       └── stream/              stream_app.py, fairscheduler.xml
 ├── airflow/
-│   ├── Dockerfile          Airflow 3.4.1 + docker CLI + ethcsv
-│   └── dags/               eth_batch_pipeline.py
-├── extractor/              Go extractor ethcsv
-├── producer/               Binance WebSocket → Kafka
-├── data/landing/           prihvatni direktorijum za CSV (van git-a)
-├── docs/                   arhitektura, data lake, sesija projektovanja, demo
-├── ASVSP - Tehnička specifikacija (2).pdf   specifikacija predmeta
-└── EtherFlow.pdf           KT1 prezentacija
+│   ├── Dockerfile               Airflow 3.4.1 + docker CLI + ethcsv
+│   └── dags/                    eth_batch_pipeline.py
+├── extractor/                   ethcsv: Go JSON-RPC → CSV extractor (main.go, Dockerfile)
+├── producer/                    Binance WebSocket → Kafka (producer.py, Dockerfile)
+├── data/landing/                landing directory for extracted CSVs (git-ignored)
+├── docs/                        architecture, data lake, design session, demo runbook
+├── EtherFlow.pdf                KT1 presentation (personas and questions)
+└── ASVSP - Tehnička specifikacija (2).pdf   course specification
 ```
 
-## Kontrolne tačke
+## Navigating the code
 
-| | Sadržaj | Status |
+Suggested reading order for a first walkthrough:
+
+1. **[`compose.yaml`](compose.yaml)**: the map of the system. Each service is one component; the `x-*` anchors hold settings shared by the Hadoop, Spark and Airflow services.
+2. **[`spark/jobs/common.py`](spark/jobs/common.py)**: the lake paths and the 24-column raw schema every batch job relies on.
+3. **Batch lane**, in pipeline order:
+   - [`extractor/main.go`](extractor/main.go): how a CSV is produced.
+   - [`01_ingest_raw.py`](spark/jobs/batch/01_ingest_raw.py): byte copy into raw, plus a manifest.
+   - [`02_transform.py`](spark/jobs/batch/02_transform.py): derived columns, Delta `MERGE`, constraints.
+   - [`03_quality.py`](spark/jobs/batch/03_quality.py): checks that fail the run.
+4. **[`airflow/dags/eth_batch_pipeline.py`](airflow/dags/eth_batch_pipeline.py)**: how the batch lane is chained, how block ranges and the watermark work, and how Spark is invoked.
+5. **Stream lane**:
+   - [`producer/producer.py`](producer/producer.py): WebSocket to Kafka.
+   - [`spark/jobs/stream/stream_app.py`](spark/jobs/stream/stream_app.py): five queries (archive, parse, candles), the Elasticsearch sink and hourly compaction.
+6. **Images and configuration**: the Dockerfiles in [`hadoop/`](hadoop/), [`spark/`](spark/) and [`airflow/`](airflow/), and [`spark/conf/spark-defaults.conf`](spark/conf/spark-defaults.conf).
+
+Conventions:
+- Batch jobs are plain PySpark scripts that share `common.py` via `--py-files`.
+- Every job is safe to re-run.
+- Spark settings live in `spark-defaults.conf`, not in individual jobs.
+- Git history follows [Conventional Commits](https://www.conventionalcommits.org/) in the order the system was built, so `git log --reverse` is a guided tour.
+
+## Operations and troubleshooting
+
+| Task | Command |
+|---|---|
+| Stop everything, keep data | `docker compose --profile stream --profile batch --profile tools stop` |
+| Remove containers **and all data** | `docker compose --profile stream --profile batch --profile tools down -v` |
+| Follow a service's logs | `docker compose logs -f stream-app` |
+| Inspect HDFS | `docker compose exec namenode hdfs dfsadmin -report` |
+| List Kafka topics | `docker compose exec kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:19092 --list` |
+
+| Symptom | Cause | Fix |
 |---|---|---|
-| KT1 | Domen, persone, 12 paketnih i 5 pitanja nad tokom ([`EtherFlow.pdf`](EtherFlow.pdf)) | završeno |
-| KT2 | Dijagram, sve komponente u kontejnerima i povezane, definicija data lake-a, automatsko učitavanje u raw i transformed, arhiviranje toka, dokaz serving putanje | ovaj release |
-| KT3 | 12 upita sa window funkcijama (Q1–Q12) i curated zona, 5 obrada toka sa prozorima i spajanjima (S1–S5), Kibana dashboardi (Q1, Q6, Q8 i dalje), orkestracija celog lanca | planirano |
+| A container exits with `137` / `OOMKilled` (often Elasticsearch) | Not enough Docker memory | Give Docker ≥ 12 GB, or run one lane at a time; with ~8 GB run Kibana with only one lane and avoid extra `spark-submit` while `stream` runs |
+| Batch job waits for resources | Stream app holds the other cores | Keep `BATCH_CORES_MAX=2`, or stop the stream profile for a backfill |
+| Port already in use | Another local service | Change the host port (e.g. `SPARK_UI_PORT`) in `.env` |
+| Producer cannot connect (HTTP 451) | Binance blocks the region or VPN | Disable the VPN; the default `data-stream.binance.vision` endpoint is market-data only |
+| Extractor exits non-zero | RPC rate limit (429) or error | Lower `workers`, or set `ETH_RPC_URL` to a provider with a free API key |
 
-Slajdovi 14 i 16 KT1 prezentacije (BigQuery, CoinGecko, Citus, Metabase) zamenjeni su dijagramom iznad; obrazloženje je u [`docs/design-session.md`](docs/design-session.md#9-promene-u-odnosu-na-kt1).
+## Roadmap
 
-## Dokumentacija
+| Milestone | Scope | Status |
+|---|---|---|
+| KT1 | Domain, personas, 12 batch and 5 streaming questions ([`EtherFlow.pdf`](EtherFlow.pdf)) | done |
+| KT2 | Architecture diagram, all components containerized and wired, data lake definition, automated loading, stream ingestion | done |
+| KT3 | Q1–Q12 with Spark SQL window functions in the curated zone, S1–S5 stream processors with windows and stream–stream / stream–batch joins, Kibana dashboards | in progress |
 
-- [`docs/architecture.md`](docs/architecture.md) – dijagram, komponente i zaduženja, tok podataka
-- [`docs/data-lake.md`](docs/data-lake.md) – definicija zona, šeme, pravila, ponovna obrada
-- [`docs/design-session.md`](docs/design-session.md) – sesija projektovanja: upitnik, ciljevi, bolne tačke, atributi kvaliteta, dnevnik odluka
-- [`docs/demo-kt2.md`](docs/demo-kt2.md) – scenario odbrane KT2
+## Documentation
+
+The detailed documents are written in Serbian:
+
+- [`docs/architecture.md`](docs/architecture.md): diagram, components and responsibilities, data flow
+- [`docs/data-lake.md`](docs/data-lake.md): zone definitions, schemas, rules, replay and rebuild
+- [`docs/design-session.md`](docs/design-session.md): architecture design session, quality attributes, decision log, changes since KT1
+- [`docs/demo-kt2.md`](docs/demo-kt2.md): step-by-step KT2 demo runbook
+
+## Author and license
+
+Branislav Stojković (E2 64/2025), Faculty of Technical Sciences, University of Novi Sad.
+Coursework for *Architecture of Big Data Systems*. No open-source license has been chosen yet, so all rights are reserved by default.
