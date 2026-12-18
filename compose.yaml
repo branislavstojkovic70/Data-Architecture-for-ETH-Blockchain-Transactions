@@ -1,7 +1,7 @@
 # EtherFlow – DeFi Blockchain Analytics Platform
 #
 #   docker compose up -d                      core: HDFS, Spark, Elasticsearch, Kibana
-#   docker compose --profile stream up -d     + Kafka, Binance producer
+#   docker compose --profile stream up -d     + Kafka, Binance producer, streaming app (Spark -> lake + Elasticsearch)
 #   docker compose --profile batch up -d      + Airflow (orchestrates the batch pipeline)
 #   docker compose --profile stream --profile tools up -d   + Kafka UI (needs the stream profile)
 #   docker compose run --rm extractor -start S -end E -out /data/landing/eth_S_E.csv   (manual extract; DAG seed mode expects this name)
@@ -270,9 +270,54 @@ services:
       retries: 3
     profiles: ["stream"]
 
+  # ---------------------------------------------------------------- Stream processing (Spark Structured Streaming)
   # Long-running Spark application (client mode: the driver runs here, executors on the workers).
   # Kafka -> raw Delta -> transformed Delta, and Kafka -> 1-minute candles -> Elasticsearch.
   # Resources (2 cores, 1 executor of 1 core/768m per worker) are set in stream_app.py; --conf here would override them.
+  stream-app:
+    <<: *spark
+    hostname: stream-app
+    command:
+      - /opt/spark/bin/spark-submit
+      - --master=spark://spark-master:7077
+      - --deploy-mode=client
+      - --name=etherflow-stream
+      - --driver-memory=768m   # measured peak heap ~450 MB; the VM has no room to spare (Elasticsearch gets OOM-killed first)
+      # executors connect back to the driver: fixed ports on this container's hostname
+      - --conf=spark.driver.host=stream-app
+      - --conf=spark.driver.bindAddress=0.0.0.0
+      - --conf=spark.driver.port=7078
+      - --conf=spark.driver.blockManager.port=7079
+      - --py-files=/opt/etherflow/jobs/common.py
+      - /opt/etherflow/jobs/stream/stream_app.py
+    environment:
+      KAFKA_BOOTSTRAP: kafka:19092
+      ES_URL: http://elasticsearch:9200
+    ports:
+      - "127.0.0.1:4041:4040"   # UI of the streaming app (Structured Streaming tab)
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+      hdfs-init:
+        condition: service_completed_successfully
+      spark-master:
+        condition: service_healthy
+      spark-worker1:
+        condition: service_healthy
+      spark-worker2:
+        condition: service_healthy
+      elasticsearch:
+        condition: service_healthy
+    # The app's StreamingQueryListener touches the file on every query progress/idle event
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import os,sys,time; sys.exit(time.time()-os.path.getmtime('/tmp/heartbeat') > 180)"]
+      interval: 30s
+      start_period: 180s
+      retries: 3
+    # A failed query ends the app (awaitAnyTermination); it restarts and resumes from the HDFS checkpoints
+    restart: unless-stopped
+    profiles: ["stream"]
+
   # ---------------------------------------------------------------- Batch ingestion (Go extractor, run on demand)
   extractor:
     build: ./extractor
