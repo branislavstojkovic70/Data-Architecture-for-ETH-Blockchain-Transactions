@@ -13,7 +13,7 @@ docker run --rm -u "$(id -u):$(id -g)" -v "$PWD/docs":/data minlag/mermaid-cli:1
 
 | Komponenta | Zaduženje | Zašto baš ona | Kontejner |
 |---|---|---|---|
-| Go extractor `ethcsv` | Preuzima blokove i receipts sa Ethereum RPC čvora i piše CSV (24 kolone) | Paralelni batch RPC zahtevi; jedan statički binarni fajl | `extractor/` (multi-stage → `scratch`), ugrađen i u Airflow sliku |
+| Go scraper `ethcsv` | Preuzima blokove i receipts sa Ethereum RPC čvora i piše CSV (24 kolone) | Paralelni batch RPC zahtevi; jedan statički binarni fajl | `scraper/` (multi-stage → `scratch`), ugrađen i u Airflow sliku |
 | Python producer | Čita Binance WebSocket, dodaje `ingest_ts`, proređuje bookTicker, šalje u Kafku | Jednostavan asinhroni WebSocket klijent; bookTicker nema vreme događaja | `producer/` (`python:3.12-slim`) |
 | Apache Kafka 4.4 (KRaft) | Bafer i trajni log poruka toka (retencija 72 h) | Razdvaja izvor od obrade; ponovno čitanje posle pada (QA2) | `apache/kafka:4.4.0` |
 | HDFS (Hadoop 3.5) | Data lake sa raw, transformed i curated zonom | Obrađen na predmetu; direktno podržan u Spark-u; atomični rename za Delta log | `hadoop/` (sopstvena arm64 slika), 1 namenode + 2 datanode-a |
@@ -21,7 +21,7 @@ docker run --rm -u "$(id -u):$(id -g)" -v "$PWD/docs":/data minlag/mermaid-cli:1
 | Delta Lake 4.5 | Format tabela u transformed i curated zoni i za sirovu arhivu toka u raw zoni (`delta.appendOnly=true`) | ACID, `MERGE` (idempotentno učitavanje), time travel, osvežavanje statičke strane spajanja; append-only sprovodi sama tabela | jar u Spark slici |
 | Elasticsearch 9.6 | Skladište rezultata paketne obrade i obrade tokova (u KT2 indeks `stream-trades-1m`) | Brze agregacije nad vremenskim serijama; naveden u zahtevu predmeta | `docker.elastic.co/elasticsearch/elasticsearch:9.6.0`, `restart: unless-stopped` |
 | Kibana 9.6 | Dashboardi za obe persone | Prirodan par sa Elasticsearch-om | `docker.elastic.co/kibana/kibana:9.6.0` |
-| Apache Airflow 3.4 | Orkestracija paketnog pipeline-a (extractor → Spark poslovi) | DAG kao kod, ponovni pokušaji, UI | `airflow/` (`apache/airflow:3.4.1-python3.12` + docker CLI + `ethcsv`), PostgreSQL 17, zajednički Fernet ključ iz `.env` |
+| Apache Airflow 3.4 | Orkestracija paketnog pipeline-a (scraper → Spark poslovi) | DAG kao kod, ponovni pokušaji, UI | `airflow/` (`apache/airflow:3.4.1-python3.12` + docker CLI + `ethcsv`), PostgreSQL 17, zajednički Fernet ključ iz `.env` |
 
 ## Tok podataka
 

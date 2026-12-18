@@ -1,4 +1,4 @@
 # Root build context is used by airflow/Dockerfile; keep it small.
 *
-!extractor/
-extractor/*.csv
+!scraper/
+scraper/*.csv

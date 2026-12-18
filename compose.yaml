@@ -4,7 +4,7 @@
 #   docker compose --profile stream up -d     + Kafka, Binance producer, streaming app (Spark -> lake + Elasticsearch)
 #   docker compose --profile batch up -d      + Airflow (orchestrates the batch pipeline)
 #   docker compose --profile stream --profile tools up -d   + Kafka UI (needs the stream profile)
-#   docker compose run --rm extractor -start S -end E -out /data/landing/eth_S_E.csv   (manual extract; DAG seed mode expects this name)
+#   docker compose run --rm scraper -start S -end E -out /data/landing/eth_S_E.csv   (manual extract; DAG seed mode expects this name)
 #
 # Copy .env.example to .env first. All UIs are bound to 127.0.0.1 only.
 
@@ -318,10 +318,10 @@ services:
     restart: unless-stopped
     profiles: ["stream"]
 
-  # ---------------------------------------------------------------- Batch ingestion (Go extractor, run on demand)
-  extractor:
-    build: ./extractor
-    image: etherflow/extractor:latest
+  # ---------------------------------------------------------------- Batch ingestion (Go scraper, run on demand)
+  scraper:
+    build: ./scraper
+    image: etherflow/scraper:latest
     environment:
       ETH_RPC_URL: ${ETH_RPC_URL:?set in .env}
     volumes:
