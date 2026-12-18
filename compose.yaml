@@ -1,0 +1,418 @@
+# EtherFlow – DeFi Blockchain Analytics Platform
+#
+#   docker compose up -d                      core: HDFS, Spark, Elasticsearch, Kibana
+#   docker compose --profile stream up -d     + Kafka, Binance producer, streaming app (Spark -> lake + Elasticsearch)
+#   docker compose --profile batch up -d      + Airflow (orchestrates the batch pipeline)
+#   docker compose --profile stream --profile tools up -d   + Kafka UI (needs the stream profile)
+#   docker compose run --rm extractor -start S -end E -out /data/landing/eth_S_E.csv   (manual extract; DAG seed mode expects this name)
+#
+# Copy .env.example to .env first. All UIs are bound to 127.0.0.1 only.
+
+name: etherflow
+
+x-hadoop: &hadoop
+  image: etherflow/hadoop:${HADOOP_VERSION:?set in .env}
+  pull_policy: never   # built by the namenode service
+  environment:
+    HADOOP_HEAPSIZE_MAX: 512m
+
+x-spark: &spark
+  image: etherflow/spark:${SPARK_VERSION:?set in .env}
+  pull_policy: never   # built by the spark-master service
+  volumes:
+    - ./spark/jobs:/opt/etherflow/jobs:ro
+    - ./data/landing:/data/landing
+
+x-airflow: &airflow
+  image: etherflow/airflow:${AIRFLOW_VERSION:?set in .env}
+  pull_policy: never   # built by the airflow-init service
+  # group 0 gives access to the mounted docker.sock
+  user: "${AIRFLOW_UID:-50000}:0"
+  environment:
+    AIRFLOW__CORE__EXECUTOR: LocalExecutor
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:${AIRFLOW_DB_PASSWORD:?set in .env}@airflow-db/airflow
+    AIRFLOW__CORE__EXECUTION_API_SERVER_URL: http://airflow-apiserver:8080/execution/
+    AIRFLOW__API_AUTH__JWT_SECRET: ${AIRFLOW_JWT_SECRET:?set in .env}
+    # Shared key: otherwise every container generates its own and cannot read Variables the others wrote
+    AIRFLOW__CORE__FERNET_KEY: ${AIRFLOW_FERNET_KEY:?set in .env}
+    AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+    AIRFLOW__CORE__DEFAULT_TIMEZONE: utc
+    AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "true"
+    # Local single-user setup: no login screen
+    AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_ALL_ADMINS: "true"
+    AIRFLOW__SCHEDULER__ENABLE_HEALTH_CHECK: "true"
+    ETH_RPC_URL: ${ETH_RPC_URL:?set in .env}
+    SPARK_MASTER_CONTAINER: spark-master
+    BATCH_CORES_MAX: ${BATCH_CORES_MAX:-2}
+  volumes:
+    - ./airflow/dags:/opt/airflow/dags
+    - airflow-logs:/opt/airflow/logs
+    - ./data/landing:/data/landing
+    # Root-equivalent access to the host's Docker (see docs): used for `docker exec spark-master spark-submit ...`
+    - /var/run/docker.sock:/var/run/docker.sock
+  profiles: ["batch"]
+
+services:
+  # ---------------------------------------------------------------- HDFS (data lake)
+  namenode:
+    <<: *hadoop
+    build:
+      context: ./hadoop
+      args:
+        HADOOP_VERSION: ${HADOOP_VERSION}
+    hostname: namenode
+    command: ["namenode"]
+    ports:
+      - "127.0.0.1:9870:9870"
+    volumes:
+      - hdfs-name:/hadoop/dfs/name
+    healthcheck:
+      test: ["CMD", "curl", "-fs", "http://localhost:9870/"]
+      interval: 10s
+      retries: 12
+
+  datanode1:
+    <<: *hadoop
+    hostname: datanode1
+    command: ["datanode"]
+    volumes:
+      - hdfs-data1:/hadoop/dfs/data
+    depends_on:
+      namenode:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-fs", "http://localhost:9864/"]
+      interval: 10s
+      retries: 12
+
+  datanode2:
+    <<: *hadoop
+    hostname: datanode2
+    command: ["datanode"]
+    volumes:
+      - hdfs-data2:/hadoop/dfs/data
+    depends_on:
+      namenode:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-fs", "http://localhost:9864/"]
+      interval: 10s
+      retries: 12
+
+  # Creates the medallion zones once both datanodes are up
+  hdfs-init:
+    <<: *hadoop
+    command:
+      - hdfs
+      - dfs
+      - -mkdir
+      - -p
+      - /lake/raw/ethereum/transactions
+      - /lake/raw/binance/trades
+      - /lake/raw/binance/book
+      - /lake/transformed
+      - /lake/curated
+      - /checkpoints
+    depends_on:
+      datanode1:
+        condition: service_healthy
+      datanode2:
+        condition: service_healthy
+    restart: "no"
+
+  # ---------------------------------------------------------------- Spark (batch + streaming)
+  spark-master:
+    <<: *spark
+    build:
+      context: ./spark
+      args:
+        SPARK_VERSION: ${SPARK_VERSION}
+    container_name: spark-master
+    hostname: spark-master
+    command: ["/opt/spark/bin/spark-class", "org.apache.spark.deploy.master.Master"]
+    environment:
+      # Standalone gives an app every free core unless it sets spark.cores.max; cap the default at 2
+      SPARK_MASTER_OPTS: -Dspark.deploy.defaultCores=2
+    ports:
+      - "127.0.0.1:${SPARK_UI_PORT:-8088}:8080"   # master UI
+      - "127.0.0.1:4040:4040"   # UI of jobs submitted via docker exec
+    healthcheck:
+      test: ["CMD", "curl", "-fs", "http://localhost:8080/"]
+      interval: 10s
+      retries: 12
+
+  spark-worker1:
+    <<: *spark
+    hostname: spark-worker1
+    command: ["/opt/spark/bin/spark-class", "org.apache.spark.deploy.worker.Worker", "spark://spark-master:7077"]
+    environment:
+      SPARK_WORKER_CORES: ${SPARK_WORKER_CORES:-2}
+      SPARK_WORKER_MEMORY: ${SPARK_WORKER_MEMORY:-2g}
+    depends_on:
+      spark-master:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-fs", "http://localhost:8081/"]
+      interval: 10s
+      retries: 12
+
+  spark-worker2:
+    <<: *spark
+    hostname: spark-worker2
+    command: ["/opt/spark/bin/spark-class", "org.apache.spark.deploy.worker.Worker", "spark://spark-master:7077"]
+    environment:
+      SPARK_WORKER_CORES: ${SPARK_WORKER_CORES:-2}
+      SPARK_WORKER_MEMORY: ${SPARK_WORKER_MEMORY:-2g}
+    depends_on:
+      spark-master:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-fs", "http://localhost:8081/"]
+      interval: 10s
+      retries: 12
+
+  # ---------------------------------------------------------------- Serving (Elasticsearch + Kibana)
+  elasticsearch:
+    image: docker.elastic.co/elasticsearch/elasticsearch:${ELASTIC_VERSION:?set in .env}
+    environment:
+      discovery.type: single-node
+      xpack.security.enabled: "false"
+      ES_JAVA_OPTS: -Xms${ES_HEAP:-1g} -Xmx${ES_HEAP:-1g}
+    ports:
+      - "127.0.0.1:9200:9200"
+    volumes:
+      - es-data:/usr/share/elasticsearch/data
+    # The VM is memory-tight: if the kernel OOM-kills ES, Docker brings it back
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fs http://localhost:9200/_cluster/health | grep -qv '\"status\":\"red\"'"]
+      interval: 10s
+      retries: 18
+
+  kibana:
+    image: docker.elastic.co/kibana/kibana:${ELASTIC_VERSION:?set in .env}
+    environment:
+      ELASTICSEARCH_HOSTS: http://elasticsearch:9200
+    ports:
+      - "127.0.0.1:5601:5601"
+    depends_on:
+      elasticsearch:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fs http://localhost:5601/api/status | grep -q '\"level\":\"available\"'"]
+      interval: 15s
+      retries: 20
+
+  # ---------------------------------------------------------------- Streaming ingestion (Kafka + producer)
+  kafka:
+    image: apache/kafka:${KAFKA_VERSION:?set in .env}
+    hostname: kafka
+    environment:
+      CLUSTER_ID: ${KAFKA_CLUSTER_ID:?set in .env}
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:29093
+      KAFKA_LISTENERS: CONTROLLER://:29093,PLAINTEXT://:19092,PLAINTEXT_HOST://:9092
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:19092,PLAINTEXT_HOST://localhost:9094
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_SHARE_COORDINATOR_STATE_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_SHARE_COORDINATOR_STATE_TOPIC_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+      KAFKA_HEAP_OPTS: -Xms512m -Xmx512m
+    ports:
+      - "127.0.0.1:9094:9092"
+    volumes:
+      - kafka-data:/var/lib/kafka/data
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:19092 --list >/dev/null"]
+      interval: 15s
+      timeout: 20s
+      retries: 10
+    profiles: ["stream"]
+
+  kafka-init:
+    image: apache/kafka:${KAFKA_VERSION:?set in .env}
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        for t in binance.ethusdt.trades binance.ethusdt.book; do
+          /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:19092 --create --if-not-exists \
+            --topic "$$t" --partitions 3 --replication-factor 1 --config retention.ms=259200000
+        done
+    depends_on:
+      kafka:
+        condition: service_healthy
+    restart: "no"
+    profiles: ["stream"]
+
+  producer:
+    build: ./producer
+    image: etherflow/producer:latest
+    environment:
+      KAFKA_BOOTSTRAP: kafka:19092
+      BINANCE_WS_URL: ${BINANCE_WS_URL:?set in .env}
+      BOOK_MIN_INTERVAL_MS: ${BOOK_MIN_INTERVAL_MS:-1000}
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os,sys,time; sys.exit(time.time()-os.path.getmtime('/tmp/heartbeat') > 120)"]
+      interval: 30s
+      start_period: 30s
+      retries: 3
+    profiles: ["stream"]
+
+  # ---------------------------------------------------------------- Stream processing (Spark Structured Streaming)
+  # Long-running Spark application (client mode: the driver runs here, executors on the workers).
+  # Kafka -> raw Delta -> transformed Delta, and Kafka -> 1-minute candles -> Elasticsearch.
+  # Resources (2 cores, 1 executor of 1 core/768m per worker) are set in stream_app.py; --conf here would override them.
+  stream-app:
+    <<: *spark
+    hostname: stream-app
+    command:
+      - /opt/spark/bin/spark-submit
+      - --master=spark://spark-master:7077
+      - --deploy-mode=client
+      - --name=etherflow-stream
+      - --driver-memory=768m   # measured peak heap ~450 MB; the VM has no room to spare (Elasticsearch gets OOM-killed first)
+      # executors connect back to the driver: fixed ports on this container's hostname
+      - --conf=spark.driver.host=stream-app
+      - --conf=spark.driver.bindAddress=0.0.0.0
+      - --conf=spark.driver.port=7078
+      - --conf=spark.driver.blockManager.port=7079
+      - --py-files=/opt/etherflow/jobs/common.py
+      - /opt/etherflow/jobs/stream/stream_app.py
+    environment:
+      KAFKA_BOOTSTRAP: kafka:19092
+      ES_URL: http://elasticsearch:9200
+    ports:
+      - "127.0.0.1:4041:4040"   # UI of the streaming app (Structured Streaming tab)
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+      hdfs-init:
+        condition: service_completed_successfully
+      spark-master:
+        condition: service_healthy
+      spark-worker1:
+        condition: service_healthy
+      spark-worker2:
+        condition: service_healthy
+      elasticsearch:
+        condition: service_healthy
+    # The app's StreamingQueryListener touches the file on every query progress/idle event
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import os,sys,time; sys.exit(time.time()-os.path.getmtime('/tmp/heartbeat') > 180)"]
+      interval: 30s
+      start_period: 180s
+      retries: 3
+    # A failed query ends the app (awaitAnyTermination); it restarts and resumes from the HDFS checkpoints
+    restart: unless-stopped
+    profiles: ["stream"]
+
+  # ---------------------------------------------------------------- Batch ingestion (Go extractor, run on demand)
+  extractor:
+    build: ./extractor
+    image: etherflow/extractor:latest
+    environment:
+      ETH_RPC_URL: ${ETH_RPC_URL:?set in .env}
+    volumes:
+      - ./data/landing:/data/landing
+    profiles: ["tools"]
+
+  # ---------------------------------------------------------------- Orchestration (Airflow, LocalExecutor)
+  airflow-db:
+    image: postgres:${POSTGRES_VERSION:?set in .env}
+    environment:
+      POSTGRES_USER: airflow
+      POSTGRES_PASSWORD: ${AIRFLOW_DB_PASSWORD:?set in .env}
+      POSTGRES_DB: airflow
+    volumes:
+      - airflow-db:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U airflow"]
+      interval: 5s
+      retries: 10
+    profiles: ["batch"]
+
+  airflow-init:
+    <<: *airflow
+    build:
+      context: .
+      dockerfile: airflow/Dockerfile
+      args:
+        AIRFLOW_VERSION: ${AIRFLOW_VERSION}
+    command: ["airflow", "db", "migrate"]
+    depends_on:
+      airflow-db:
+        condition: service_healthy
+    restart: "no"
+
+  airflow-apiserver:
+    <<: *airflow
+    command: ["airflow", "api-server"]
+    ports:
+      - "127.0.0.1:8080:8080"
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "curl", "-fs", "http://localhost:8080/api/v2/version"]
+      interval: 15s
+      retries: 10
+    restart: unless-stopped
+
+  airflow-scheduler:
+    <<: *airflow
+    command: ["airflow", "scheduler"]
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "curl", "-fs", "http://localhost:8974/health"]
+      interval: 15s
+      retries: 10
+    restart: unless-stopped
+
+  airflow-dag-processor:
+    <<: *airflow
+    command: ["airflow", "dag-processor"]
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD-SHELL", "airflow jobs check --job-type DagProcessorJob --hostname \"$${HOSTNAME}\""]
+      interval: 30s
+      timeout: 30s
+      retries: 5
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------- Tools
+  kafka-ui:
+    image: kafbat/kafka-ui:${KAFKA_UI_VERSION:?set in .env}
+    environment:
+      KAFKA_CLUSTERS_0_NAME: etherflow
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:19092
+    ports:
+      - "127.0.0.1:8085:8080"
+    depends_on:
+      kafka:
+        condition: service_healthy
+    profiles: ["tools"]
+
+volumes:
+  hdfs-name:
+  hdfs-data1:
+  hdfs-data2:
+  es-data:
+  kafka-data:
+  airflow-db:
+  airflow-logs:

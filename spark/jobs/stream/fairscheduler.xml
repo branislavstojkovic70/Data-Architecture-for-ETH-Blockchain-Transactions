@@ -1,0 +1,16 @@
+<?xml version="1.0"?>
+<!-- FAIR scheduler pools of the streaming app (spark.scheduler.allocation.file, set in stream_app.py) -->
+<allocations>
+  <!-- Lake queries (raw + transformed): share the pool's cores fairly among themselves -->
+  <pool name="ingest">
+    <schedulingMode>FAIR</schedulingMode>
+    <weight>1</weight>
+    <minShare>0</minShare>
+  </pool>
+  <!-- Speed path to Elasticsearch: always gets a core first, even while the lake queries catch up a backlog -->
+  <pool name="serving">
+    <schedulingMode>FIFO</schedulingMode>
+    <weight>1</weight>
+    <minShare>1</minShare>
+  </pool>
+</allocations>
