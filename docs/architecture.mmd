@@ -1,0 +1,65 @@
+flowchart LR
+    AF{{"<b>Apache Airflow 3.4</b><br/>orkestracija paketnog toka<br/>LocalExecutor + PostgreSQL"}}
+
+    subgraph SRC["Izvori"]
+        direction TB
+        RPC["<b>Ethereum mainnet</b><br/>JSON-RPC čvor<br/>istorijske transakcije"]
+        WS["<b>Binance WebSocket</b><br/>ethusdt@trade<br/>ethusdt@bookTicker"]
+    end
+
+    subgraph ING["Prikupljanje"]
+        direction TB
+        EX["<b>Go extractor</b><br/>ethcsv<br/>blokovi + receipts → CSV"]
+        PR["<b>Python producer</b><br/>dodaje ingest_ts<br/>proređuje bookTicker"]
+    end
+
+    LAND[("landing<br/>CSV ~2 GB")]
+    KF[("<b>Apache Kafka 4.4</b><br/>KRaft<br/>trades · book")]
+
+    subgraph LAKE["HDFS data lake · Hadoop 3.5 · 1 namenode + 2 datanode-a"]
+        direction LR
+        RAW[("<b>Raw</b> · bronze<br/>CSV (bajt-kopija) +<br/>append-only Delta (sirovi JSON)")]
+        TR[("<b>Transformed</b> · silver<br/>Delta Lake<br/>transakcije · trades · book")]
+        CU[("<b>Curated</b> · gold<br/>Delta Lake<br/>12 upita + profili (KT3)")]
+        RAW -->|"02_transform: MERGE po tx_hash<br/>stream: parsiranje iz arhive"| TR
+        TR -->|"KT3: Spark SQL,<br/>window funkcije"| CU
+    end
+
+    SB["<b>Spark batch</b><br/>Spark 4.1 · master + 2 workera"]
+    SS["<b>Spark Structured Streaming</b><br/>prozori · tok-tok i tok-paket spajanja"]
+
+    subgraph SERVE["Serviranje i prikaz"]
+        direction TB
+        ES[("<b>Elasticsearch 9.6</b>")]
+        KB["<b>Kibana</b><br/>dashboardi: Marko i Jelena"]
+        ES --> KB
+    end
+
+    %% paketni tok
+    RPC --> EX --> LAND -->|"01_ingest_raw:<br/>bajt-kopija + manifest"| RAW
+    CU -.->|"KT3: indeksiranje"| ES
+    AF -.->|pokreće| EX
+    AF -.->|"docker exec spark-submit<br/>01 → 02 → 03_quality"| SB
+    SB -.->|izvršava sve korake u lake-u| LAKE
+
+    %% tok u realnom vremenu
+    WS --> PR --> KF --> SS
+    SS -->|"minutne sveće stream-trades-1m<br/>(KT3: S1–S5)"| ES
+    SS -->|"arhiva sirovih poruka"| RAW
+    CU -.->|"KT3: profili gasa i aktivnosti<br/>(spajanje tok-paket)"| SS
+
+    classDef src fill:#eef2ff,stroke:#4f46e5,color:#1e1b4b
+    classDef ing fill:#f0fdf4,stroke:#16a34a,color:#052e16
+    classDef msg fill:#fdf4ff,stroke:#a21caf,color:#3b0764
+    classDef lake fill:#fffbeb,stroke:#d97706,color:#451a03
+    classDef proc fill:#fff1f2,stroke:#e11d48,color:#4c0519
+    classDef serve fill:#ecfeff,stroke:#0891b2,color:#083344
+    classDef orch fill:#f1f5f9,stroke:#475569,color:#0f172a
+
+    class RPC,WS src
+    class EX,PR,LAND ing
+    class KF msg
+    class RAW,TR,CU lake
+    class SB,SS proc
+    class ES,KB serve
+    class AF orch
