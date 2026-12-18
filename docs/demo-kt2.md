@@ -16,7 +16,7 @@ Sa tokom u radu: `stream-app` ~870 MB, workeri ~820–860 MB, Elasticsearch ~1,5
 ### Dan ranije
 
 - [ ] Memorija podešena (Plan A) ili Plan B uvežban.
-- [ ] Slike su izgrađene (jar-ovi su u Spark slici, pa demo radi i bez interneta, osim extractora i producer-a):
+- [ ] Slike su izgrađene (jar-ovi su u Spark slici, pa demo radi i bez interneta, osim scrapera i producer-a):
   ```bash
   docker compose --profile stream --profile batch --profile tools build
   ```
@@ -73,9 +73,9 @@ Na generalnoj probi ceo demo run je trajao **49 s** (50 blokova, 12.571 transakc
 
 ### 0:00–1:30 – sesija projektovanja ([`design-session.md`](design-session.md))
 
-- Otkrivanje: bolne tačke persona (Marko preplaćuje gas i kasno reaguje; Jelena mora da nađe koncentraciju, botove, manipulaciju i da ponovi svaki broj), postojeći extractor i 2 GB CSV.
+- Otkrivanje: bolne tačke persona (Marko preplaćuje gas i kasno reaguje; Jelena mora da nađe koncentraciju, botove, manipulaciju i da ponovi svaki broj), postojeći scraper i 2 GB CSV.
 - Upitnik: tri odgovora koja su najviše suzila izbor (bez oblaka i jedan arm64 laptop; raznovrsnost + brzina; tehnički korisnici → lakehouse).
-- Promene od KT1: sopstveni extractor umesto BigQuery-ja, Binance umesto CoinGecko-a, **Elasticsearch + Kibana umesto Citus + Metabase**, Delta umesto čistog Parquet-a.
+- Promene od KT1: sopstveni scraper umesto BigQuery-ja, Binance umesto CoinGecko-a, **Elasticsearch + Kibana umesto Citus + Metabase**, Delta umesto čistog Parquet-a.
 
 ### 1:30–3:00 – dijagram ([`architecture.png`](architecture.png))
 
@@ -85,10 +85,10 @@ Na generalnoj probi ceo demo run je trajao **49 s** (50 blokova, 12.571 transakc
 
 ### 3:00–4:30 – kontejneri (`compose.yaml`, `.env.example`)
 
-- Profili: jezgro (HDFS, Spark, ES, Kibana), `stream` (Kafka, producer, `stream-app`), `batch` (Airflow), `tools` (extractor, Kafka UI).
+- Profili: jezgro (HDFS, Spark, ES, Kibana), `stream` (Kafka, producer, `stream-app`), `batch` (Airflow), `tools` (scraper, Kafka UI).
 - Verzije fiksirane u `.env.example`; `${VAR:?}` odbija start bez `.env`; zajednički Fernet ključ za Airflow.
 - Healthcheck-ovi i `depends_on: condition: service_healthy / service_completed_successfully`; `stream-app` ima healthcheck na heartbeat fajl.
-- Portovi samo na `127.0.0.1`; ne-root korisnici; multi-stage extractor (`scratch`, 9 MB); sopstvena multi-arch Hadoop slika.
+- Portovi samo na `127.0.0.1`; ne-root korisnici; multi-stage scraper (`scratch`, 9 MB); sopstvena multi-arch Hadoop slika.
 - `docker.sock` u Airflow-u: svesno prihvaćen kompromis (predavanje 02, s.77) – drajver radi u Spark slici, nema neusklađenosti Python verzija.
 
 ```bash
@@ -174,7 +174,7 @@ Dok je profil `stream` ugašen, producer ne prima Binance poruke; posle ponovnog
 | `Exited (137)` / OOM | Premalo memorije. Elasticsearch se sam vraća (`restart: unless-stopped`); dok ga nema, `stream-app` i dalje piše u lake, a propuštene sveće dopiše kad se ES vrati. Pređi na Plan B |
 | DAG run čeka (`queued`) | Drugi run je aktivan (`max_active_runs=1`), npr. zakazani sa 7.200 blokova. Označi ga kao failed (zadaci se prekidaju, `trap` gasi Spark drajver), pa pokreni demo run |
 | DAG se ne pokreće posle Trigger-a | DAG je pauziran: `airflow dags unpause eth_batch_pipeline` |
-| Extractor ne može do RPC-a (429, nema mreže) | Zadatak pada sa izlaznim kodom ≠ 0 i ponavlja se. Rezerva: prikaži seed run i na njemu **Clear** zadatka `transform` (ne treba RPC; pokazuje idempotentnost) |
+| Scraper ne može do RPC-a (429, nema mreže) | Zadatak pada sa izlaznim kodom ≠ 0 i ponavlja se. Rezerva: prikaži seed run i na njemu **Clear** zadatka `transform` (ne treba RPC; pokazuje idempotentnost) |
 | Producer ne dobija poruke (HTTP 451, nema mreže) | Kafka čuva poruke 72 h, a raw/transformed tabele i ES dokumenti od ranije postoje; prikaži njih |
 | Nema dokumenata u `stream-trades-1m` | Sačekaj 2 minuta posle starta `stream-app`; `docker compose --profile stream logs --tail 50 stream-app` (poruka "Elasticsearch unreachable" znači da čeka ES) |
 | Kibana nema data view | `curl` iz odeljka "Dan ranije" |

@@ -39,7 +39,7 @@ It combines two independent sources:
 | | Historical (batch) | Real time (stream) |
 |---|---|---|
 | Source | Ethereum mainnet via JSON-RPC | Binance public WebSocket (no API key) |
-| Collected by | `ethcsv`, a Go extractor (`eth_getBlockByNumber` + `eth_getBlockReceipts`) | Python producer → Kafka |
+| Collected by | `ethcsv`, a Go scraper (`eth_getBlockByNumber` + `eth_getBlockReceipts`) | Python producer → Kafka |
 | Shape | CSV, 24 columns, one row per transaction | JSON events: `ethusdt@trade`, `ethusdt@bookTicker` |
 | Volume | 2.15 GB seed (5,378,938 transactions), ~0.75 GB per day of chain | ~22 trades/s, order book throttled to ~1/s |
 
@@ -53,7 +53,7 @@ What is implemented today:
 
 | Layer | Component | Role |
 |---|---|---|
-| Ingestion | Go extractor, Python producer | Pull blocks + receipts from an RPC node; push Binance events to Kafka |
+| Ingestion | Go scraper, Python producer | Pull blocks + receipts from an RPC node; push Binance events to Kafka |
 | Messaging | Apache Kafka (KRaft) | Buffer and replay log for the stream (72 h retention) |
 | Storage | HDFS + Delta Lake | Medallion data lake: raw (immutable), transformed (cleaned), curated (results) |
 | Processing | Apache Spark | Batch (Spark SQL) and Structured Streaming on one standalone cluster |
@@ -80,7 +80,7 @@ All versions are pinned in [`.env.example`](.env.example) and the Dockerfiles. E
 | Apache Kafka | 4.4.0, KRaft, single broker | `apache/kafka` |
 | Elasticsearch, Kibana | 9.6.0 | official Elastic images |
 | Apache Airflow | 3.4.1 (LocalExecutor, PostgreSQL 17) | own image on `apache/airflow`, [`airflow/`](airflow/) |
-| Extractor | Go 1.27 | multi-stage → `scratch`, [`extractor/`](extractor/) |
+| Scraper | Go 1.27 | multi-stage → `scratch`, [`scraper/`](scraper/) |
 | Producer | Python 3.12, `confluent-kafka`, `websockets` | [`producer/`](producer/) |
 | Kafka UI | kafbat v1.5.1 | `kafbat/kafka-ui` |
 
@@ -134,7 +134,7 @@ Once unpaused it also runs daily at 02:00 UTC.
 | `mode` | `incremental` | `incremental` extracts new blocks; `seed` ingests an existing file from `data/landing` |
 | `max_blocks` | `7200` | Block cap per run (≈ 1 day, ≈ 0.75 GB). Use `50` for a quick demo |
 | `seed_file` | | `seed` only: a file in `data/landing` named `eth_<start>_<end>.csv` |
-| `workers`, `batch` | `4`, `10` | Extractor parallelism (`ethcsv -workers`, `-batch`) |
+| `workers`, `batch` | `4`, `10` | Scraper parallelism (`ethcsv -workers`, `-batch`) |
 | `keep_landing` | `false` | Keep the landing CSV after it is copied to the raw zone |
 
 **Demo run** (50 blocks, under a minute end to end):
@@ -147,7 +147,7 @@ docker compose --profile batch exec airflow-apiserver airflow dags trigger eth_b
 **Seed from an existing CSV** produced by `ethcsv` (the 2 GB dataset is not stored in git):
 
 ```bash
-cp /path/to/eth_transactions.csv data/landing/eth_26501576_26521965.csv   # name = block range in the file
+cp scraper/eth_transactions.csv data/landing/eth_26501576_26521965.csv   # name = block range in the file
 docker compose --profile batch exec airflow-apiserver airflow dags trigger eth_batch_pipeline \
   --conf '{"mode": "seed", "seed_file": "eth_26501576_26521965.csv"}'
 ```
@@ -164,7 +164,7 @@ curl -X POST localhost:5601/api/data_views/data_view -H 'kbn-xsrf: true' -H 'Con
   -d '{"data_view":{"id":"stream-trades-1m","title":"stream-trades-1m","name":"stream-trades-1m","timeFieldName":"window_start"},"override":true}'
 ```
 
-**Run a Spark job or the extractor by hand:**
+**Run a Spark job or the scraper by hand:**
 
 ```bash
 # rebuild the transformed table from the raw zone
@@ -172,7 +172,7 @@ docker exec spark-master /opt/spark/bin/spark-submit --py-files /opt/etherflow/j
   /opt/etherflow/jobs/batch/02_transform.py --rebuild
 
 # extract a block range into data/landing (walks downward from -end to -start)
-docker compose run --rm extractor -start 26501636 -end 26501645 -size-mb 1048576 \
+docker compose run --rm scraper -start 26501636 -end 26501645 -size-mb 1048576 \
   -out /data/landing/eth_26501636_26501645.csv
 ```
 
@@ -183,7 +183,7 @@ docker compose run --rm extractor -start 26501636 -end 26501645 -size-mb 1048576
 | core (no flag) | `namenode`, `datanode1`, `datanode2`, `hdfs-init`, `spark-master`, `spark-worker1`, `spark-worker2`, `elasticsearch`, `kibana` |
 | `stream` | `kafka`, `kafka-init`, `producer`, `stream-app` |
 | `batch` | `airflow-db`, `airflow-init`, `airflow-apiserver`, `airflow-scheduler`, `airflow-dag-processor` |
-| `tools` | `extractor` (on demand), `kafka-ui` (use together with `--profile stream`) |
+| `tools` | `scraper` (on demand), `kafka-ui` (use together with `--profile stream`) |
 
 All ports are bound to `127.0.0.1` only.
 
@@ -250,7 +250,7 @@ Full schemas and rules: [`docs/data-lake.md`](docs/data-lake.md).
 ├── airflow/
 │   ├── Dockerfile               Airflow 3.4.1 + docker CLI + ethcsv
 │   └── dags/                    eth_batch_pipeline.py
-├── extractor/                   ethcsv: Go JSON-RPC → CSV extractor (main.go, Dockerfile)
+├── scraper/                   ethcsv: Go JSON-RPC → CSV scraper (main.go, Dockerfile)
 ├── producer/                    Binance WebSocket → Kafka (producer.py, Dockerfile)
 ├── data/landing/                landing directory for extracted CSVs (git-ignored)
 ├── docs/                        architecture, data lake, design session, demo runbook
@@ -265,7 +265,7 @@ Suggested reading order for a first walkthrough:
 1. **[`compose.yaml`](compose.yaml)**: the map of the system. Each service is one component; the `x-*` anchors hold settings shared by the Hadoop, Spark and Airflow services.
 2. **[`spark/jobs/common.py`](spark/jobs/common.py)**: the lake paths and the 24-column raw schema every batch job relies on.
 3. **Batch lane**, in pipeline order:
-   - [`extractor/main.go`](extractor/main.go): how a CSV is produced.
+   - [`scraper/main.go`](scraper/main.go): how a CSV is produced.
    - [`01_ingest_raw.py`](spark/jobs/batch/01_ingest_raw.py): byte copy into raw, plus a manifest.
    - [`02_transform.py`](spark/jobs/batch/02_transform.py): derived columns, Delta `MERGE`, constraints.
    - [`03_quality.py`](spark/jobs/batch/03_quality.py): checks that fail the run.
@@ -297,7 +297,7 @@ Conventions:
 | Batch job waits for resources | Stream app holds the other cores | Keep `BATCH_CORES_MAX=2`, or stop the stream profile for a backfill |
 | Port already in use | Another local service | Change the host port (e.g. `SPARK_UI_PORT`) in `.env` |
 | Producer cannot connect (HTTP 451) | Binance blocks the region or VPN | Disable the VPN; the default `data-stream.binance.vision` endpoint is market-data only |
-| Extractor exits non-zero | RPC rate limit (429) or error | Lower `workers`, or set `ETH_RPC_URL` to a provider with a free API key |
+| Scraper exits non-zero | RPC rate limit (429) or error | Lower `workers`, or set `ETH_RPC_URL` to a provider with a free API key |
 
 ## Roadmap
 

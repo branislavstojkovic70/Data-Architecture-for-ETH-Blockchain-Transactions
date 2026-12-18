@@ -32,15 +32,15 @@ hdfs://namenode:8020/
 Direktorijume `/lake/raw/...`, `/lake/transformed`, `/lake/curated` i `/checkpoints` pravi jednokratni servis `hdfs-init` čim su oba datanode-a zdrava.
 Sve putanje su definisane na jednom mestu, u `spark/jobs/common.py` (`LAKE = hdfs://namenode:8020/lake`, `RAW_ETH_TX`, `TRANSFORMED_ETH_TX`, `RAW_BINANCE_TRADES`, `RAW_BINANCE_BOOK`, `TRANSFORMED_BINANCE_TRADES`, `TRANSFORMED_BINANCE_BOOK`, `CHECKPOINTS`).
 
-**Prihvatni direktorijum (landing)** nije deo lake-a. To je `./data/landing` na hostu, montiran u Airflow, Spark i extractor kontejnere kao `/data/landing`.
-Extractor tu piše CSV, `01_ingest_raw` ga kopira u raw zonu, a zadatak `cleanup_landing` ga briše kada je bezbedno u raw zoni (osim ako je zadato `keep_landing=true`).
+**Prihvatni direktorijum (landing)** nije deo lake-a. To je `./data/landing` na hostu, montiran u Airflow, Spark i scraper kontejnere kao `/data/landing`.
+Scraper tu piše CSV, `01_ingest_raw` ga kopira u raw zonu, a zadatak `cleanup_landing` ga briše kada je bezbedno u raw zoni (osim ako je zadato `keep_landing=true`).
 Landing je van git-a (`.gitignore`).
 
 ## 2. Zone na jednom mestu
 
 | | Raw (bronze) | Transformed (silver) | Curated (gold) |
 |---|---|---|---|
-| **Sadržaj** | Ethereum: CSV iz extractora bez ikakve izmene. Binance: svaka Kafka poruka kao originalni JSON tekst + Kafka metapodaci | Deduplikovano, tipizirano, UTC, wei → ETH/gwei, izvedene kolone (sat, dan, kategorija tx, klasa vrednosti); Binance poruke parsirane u kolone | Rezultati 12 paketnih upita (window funkcije) i profili za spajanje sa tokom (KT3) |
+| **Sadržaj** | Ethereum: CSV iz scrapera bez ikakve izmene. Binance: svaka Kafka poruka kao originalni JSON tekst + Kafka metapodaci | Deduplikovano, tipizirano, UTC, wei → ETH/gwei, izvedene kolone (sat, dan, kategorija tx, klasa vrednosti); Binance poruke parsirane u kolone | Rezultati 12 paketnih upita (window funkcije) i profili za spajanje sa tokom (KT3) |
 | **Format** | Ethereum: CSV + JSON manifest. Binance: Delta (`delta.appendOnly=true`) | Delta Lake (Parquet + `_delta_log`), kompresija zstd | Delta Lake |
 | **Particionisanje** | `ingest_date` (Ethereum), `date` = datum Kafka zapisa (Binance) | `day` = datum bloka (Ethereum), datum događaja (Binance) | po tabeli (KT3) |
 | **Ko piše** | `01_ingest_raw.py` (Airflow DAG `eth_batch_pipeline`); upiti `raw_trades`, `raw_book` u `stream_app.py` (iz Kafke) | `02_transform.py` (DAG); upiti `transformed_trades`, `transformed_book` u `stream_app.py` (iz raw Delta arhive) | `04_curated.py` (KT3) |
@@ -107,7 +107,7 @@ compute_range → extract_eth → ingest_raw → save_last_block → transform �
 | Zadatak | Zona | Šta radi |
 |---|---|---|
 | `compute_range` | – | Opseg blokova: od vodenog žiga + 1 do najviše `max_blocks` blokova, ograničeno na **finalizovani** blok (`seed` režim: opseg iz imena postojećeg fajla) |
-| `extract_eth` | landing | `ethcsv -start … -end …` → `eth_<start>_<end>.csv.part`, pa `mv` u konačno ime tek kad extractor uspe |
+| `extract_eth` | landing | `ethcsv -start … -end …` → `eth_<start>_<end>.csv.part`, pa `mv` u konačno ime tek kad scraper uspe |
 | `ingest_raw` | raw | `01_ingest_raw.py` (bajt-kopija + manifest) |
 | `save_last_block` | – | Airflow Variable `eth_last_block` = max(stara vrednost, `end`); nikad ne ide unazad |
 | `transform` | transformed | `02_transform.py --ingest-date <datum>` (MERGE) |
@@ -176,7 +176,7 @@ Particiona kolona `ingest_date` (date) dolazi iz putanje.
 | Fajl | `eth_26501576_26521965.csv`, 2.148.675.506 B |
 | Redovi | **5.378.938** transakcija, 0 duplikata `tx_hash` |
 | Blokovi | 26.501.576 – 26.521.965 (20.390 brojeva) |
-| Bez redova | 21 broj bloka: 26.508.797 je zaista prazan blok; 26.501.636–645 i 26.501.676–685 su izgubljeni pri zaustavljanju extractora na `-size-mb` (paralelni radnici su imali dva batch-a od po 10 blokova u letu) |
+| Bez redova | 21 broj bloka: 26.508.797 je zaista prazan blok; 26.501.636–645 i 26.501.676–685 su izgubljeni pri zaustavljanju scrapera na `-size-mb` (paralelni radnici su imali dva batch-a od po 10 blokova u letu) |
 | Vreme | 2026-11-26 19:51:11 → 2026-11-29 15:59:11 UTC (4 dana u particiji `day`) |
 | Posebno | 25.756 redova sa `value_wei` > `Long.MAX`; 11.010 kreiranja ugovora (prazan `to_address`) |
 
@@ -285,7 +285,7 @@ hdfs://namenode:8020/checkpoints/stream/
 | Zadatak `transform` u DAG-u pao i posle ponovnih pokušaja | U Airflow-u "Clear" na tom zadatku (ponovo se izvršava za isti `ingest_date`), ili ručno `--ingest-date`. Vodeni žig je već pomeren posle `ingest_raw`, pa sledeći run ne preuzima iste blokove ponovo |
 | Vratiti tabelu na staru verziju | `RESTORE TABLE delta.\`<putanja>\` TO VERSION AS OF <n>` |
 | Uporediti verzije | `DESCRIBE HISTORY delta.\`<putanja>\``, čitanje sa `versionAsOf` / `timestampAsOf` |
-| Rupa u Ethereum opsegu | Preuzeti nedostajuće blokove extractorom u `eth_<start>_<end>.csv` i pokrenuti DAG u `seed` režimu; MERGE ubacuje samo nove transakcije |
+| Rupa u Ethereum opsegu | Preuzeti nedostajuće blokove scraperom u `eth_<start>_<end>.csv` i pokrenuti DAG u `seed` režimu; MERGE ubacuje samo nove transakcije |
 | Obnova Binance transformed tabela | Novi checkpoint (`transformed_trades_v2`) i prazna ciljna tabela: upit ponovo pročita celu raw arhivu; ili paketno iste funkcije `parse_trades`/`parse_book` nad raw tabelom |
 
 Komande (pokreću se u `spark-master` kontejneru):

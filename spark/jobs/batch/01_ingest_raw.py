@@ -1,4 +1,4 @@
-"""01_ingest_raw - copy one extractor CSV from the landing dir into the raw zone, byte for byte.
+"""01_ingest_raw - copy one scraper CSV from the landing dir into the raw zone, byte for byte.
 
   raw/ethereum/transactions/ingest_date=<d>/<name>                 the unchanged CSV
   raw/ethereum/transactions/ingest_date=<d>/_manifest_<name>.json  bytes, sha256, block range, time

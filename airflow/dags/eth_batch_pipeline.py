@@ -9,7 +9,7 @@ Modes (trigger form / dag_run.conf):
       finalized head. Watermark = max(Variable eth_last_block, highest <end> among raw files
       eth_<start>_<end>.csv). Empty lake and no Variable -> a manual run cold-starts with the newest
       max_blocks blocks; a scheduled run skips (seed first).
-  seed: ingest an existing landing file eth_<start>_<end>.csv without calling the extractor.
+  seed: ingest an existing landing file eth_<start>_<end>.csv without calling the scraper.
 Demo: trigger incremental with max_blocks=50 (about 5 MB, the whole DAG in a few minutes).
 
 Spark jobs run inside the spark-master container via `docker exec ... spark-submit`, so the driver uses
@@ -176,7 +176,7 @@ ethcsv -rpc "$ETH_RPC_URL" -start {rng('start')} -end {rng('end')} \\
   -size-mb {NO_SIZE_CAP_MB} -workers {{{{ params.workers }}}} -batch {{{{ params.batch }}}} \\
   -out "$OUT.part" 2>&1 | tee "$LOG"
 # second guard: any GRESKA line means the file is incomplete
-if grep -q 'GRESKA' "$LOG"; then echo "extractor reported an error, see log above" >&2; exit 1; fi
+if grep -q 'GRESKA' "$LOG"; then echo "scraper reported an error, see log above" >&2; exit 1; fi
 mv -f "$OUT.part" "$OUT"
 """,
         execution_timeout=timedelta(hours=3),
