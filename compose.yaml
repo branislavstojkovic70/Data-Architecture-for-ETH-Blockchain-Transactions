@@ -406,6 +406,7 @@ services:
     depends_on:
       kafka:
         condition: service_healthy
+        required: false   # kafka is in the stream profile; keeps `--profile tools` valid on its own
     profiles: ["tools"]
 
 volumes:
